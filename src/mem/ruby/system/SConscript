@@ -43,12 +43,15 @@ Import('*')
 if not env['CONF']['RUBY']:
     Return()
 
+
 if env['CONF']['BUILD_GPU']:
     SimObject('GPUCoalescer.py', sim_objects=['RubyGPUCoalescer'])
 SimObject('RubySystem.py', sim_objects=['RubySystem'])
 SimObject('Sequencer.py', sim_objects=[
     'RubyPort', 'RubyPortProxy', 'RubySequencer', 'RubyHTMSequencer',
     'DMASequencer'])
+SimObject('PCRoutingSequencer.py', sim_objects=['PCRoutingSequencer'])
+SimObject('PCRoutingBridge.py', sim_objects=['PCRoutingBridge'])
 if env['CONF']['BUILD_GPU']:
     SimObject('VIPERCoalescer.py', sim_objects=['VIPERCoalescer'])
     SimObject('VIPERSequencer.py', sim_objects=['VIPERSequencer'])
@@ -62,6 +65,8 @@ Source('RubyPort.cc')
 Source('RubyPortProxy.cc')
 Source('RubySystem.cc')
 Source('Sequencer.cc')
+Source('PCRoutingSequencer.cc')
+Source('PCRoutingBridge.cc')
 if env['CONF']['BUILD_GPU']:
     Source('VIPERCoalescer.cc')
     Source('VIPERSequencer.cc')

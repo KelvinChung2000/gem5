@@ -47,134 +47,129 @@
 #include "params/RubySystem.hh"
 #include "sim/clocked_object.hh"
 
-namespace gem5
-{
+namespace gem5 {
 
-namespace memory
-{
+namespace memory {
 class SimpleMemory;
 } // namespace memory
 
-namespace ruby
-{
+namespace ruby {
 
 class Network;
 class AbstractController;
 
-class RubySystem : public ClockedObject
-{
-  public:
-    PARAMS(RubySystem);
-    RubySystem(const Params &p);
-    ~RubySystem();
+class RubySystem : public ClockedObject {
+public:
+  PARAMS(RubySystem);
+  RubySystem(const Params &p);
+  ~RubySystem();
 
-    // config accessors
-    int getRandomization() { return m_randomization; }
-    uint32_t getBlockSizeBytes() { return m_block_size_bytes; }
-    uint32_t getBlockSizeBits() { return m_block_size_bits; }
-    uint32_t getMemorySizeBits() { return m_memory_size_bits; }
-    bool getWarmupEnabled() { return m_warmup_enabled; }
-    bool getCooldownEnabled() { return m_cooldown_enabled; }
+  // config accessors
+  int getRandomization() { return m_randomization; }
+  uint32_t getBlockSizeBytes() { return m_block_size_bytes; }
+  uint32_t getBlockSizeBits() { return m_block_size_bits; }
+  uint32_t getMemorySizeBits() { return m_memory_size_bits; }
+  bool getWarmupEnabled() { return m_warmup_enabled; }
+  bool getCooldownEnabled() { return m_cooldown_enabled; }
 
-    memory::SimpleMemory *getPhysMem() { return m_phys_mem; }
-    Cycles getStartCycle() { return m_start_cycle; }
-    bool getAccessBackingStore() { return m_access_backing_store; }
+  memory::SimpleMemory *getPhysMem() { return m_phys_mem; }
+  Cycles getStartCycle() { return m_start_cycle; }
+  bool getAccessBackingStore() { return m_access_backing_store; }
 
-    // Public Methods
-    Profiler*
-    getProfiler()
-    {
-        assert(m_profiler != NULL);
-        return m_profiler;
-    }
+  // Public Methods
+  Profiler *getProfiler() {
+    assert(m_profiler != NULL);
+    return m_profiler;
+  }
 
-    void regStats() override {
-        ClockedObject::regStats();
-    }
-    void collateStats() { m_profiler->collateStats(); }
-    void resetStats() override;
+  void regStats() override { ClockedObject::regStats(); }
+  void collateStats() { m_profiler->collateStats(); }
+  void resetStats() override;
 
-    void memWriteback() override;
-    void serialize(CheckpointOut &cp) const override;
-    void unserialize(CheckpointIn &cp) override;
-    void drainResume() override;
-    void process();
-    void init() override;
-    void startup() override;
-    bool functionalRead(Packet *ptr);
-    bool functionalWrite(Packet *ptr);
+  void memWriteback() override;
+  void serialize(CheckpointOut &cp) const override;
+  void unserialize(CheckpointIn &cp) override;
+  void drainResume() override;
+  void process();
+  void init() override;
+  void startup() override;
+  bool functionalRead(Packet *ptr);
+  bool functionalWrite(Packet *ptr);
 
-    void registerNetwork(Network*);
-    void registerAbstractController(
-        AbstractController*, std::unique_ptr<ProtocolInfo>
-    );
-    void registerMachineID(const MachineID& mach_id, Network* network);
-    void registerRequestorIDs();
+  void registerNetwork(Network *);
+  void registerAbstractController(AbstractController *,
+                                  std::unique_ptr<ProtocolInfo>);
+  void registerMachineID(const MachineID &mach_id, Network *network);
+  void registerRequestorIDs();
 
-    bool eventQueueEmpty() { return eventq->empty(); }
-    void enqueueRubyEvent(Tick tick)
-    {
-        auto e = new EventFunctionWrapper(
-            [this]{ processRubyEvent(); }, "RubyEvent");
-        schedule(e, tick);
-    }
+  bool eventQueueEmpty() { return eventq->empty(); }
+  void enqueueRubyEvent(Tick tick) {
+    auto e =
+        new EventFunctionWrapper([this] { processRubyEvent(); }, "RubyEvent");
+    schedule(e, tick);
+  }
 
-    const ProtocolInfo& getProtocolInfo() { return *protocolInfo; }
+  const ProtocolInfo &getProtocolInfo() { return *protocolInfo; }
 
-  private:
-    // Private copy constructor and assignment operator
-    RubySystem(const RubySystem& obj);
-    RubySystem& operator=(const RubySystem& obj);
+private:
+  // Private copy constructor and assignment operator
+  RubySystem(const RubySystem &obj);
+  RubySystem &operator=(const RubySystem &obj);
 
-    void makeCacheRecorder(uint8_t *uncompressed_trace,
-                           uint64_t cache_trace_size,
-                           uint64_t block_size_bytes);
+  void makeCacheRecorder(uint8_t *uncompressed_trace, uint64_t cache_trace_size,
+                         uint64_t block_size_bytes);
 
-    static void readCompressedTrace(std::string filename,
-                                    uint8_t *&raw_data,
-                                    uint64_t &uncompressed_trace_size);
-    static void writeCompressedTrace(uint8_t *raw_data, std::string file,
-                                     uint64_t uncompressed_trace_size);
+  static void readCompressedTrace(std::string filename, uint8_t *&raw_data,
+                                  uint64_t &uncompressed_trace_size);
+  static void writeCompressedTrace(uint8_t *raw_data, std::string file,
+                                   uint64_t uncompressed_trace_size);
 
-    void processRubyEvent();
+  void processRubyEvent();
 
-    // Called from `functionalRead` depending on if the protocol needs
-    // partial functional reads.
-    bool simpleFunctionalRead(PacketPtr pkt);
-    bool partialFunctionalRead(PacketPtr pkt);
+  // Called from `functionalRead` depending on if the protocol needs
+  // partial functional reads.
+  bool simpleFunctionalRead(PacketPtr pkt);
+  bool partialFunctionalRead(PacketPtr pkt);
 
-  private:
-    // configuration parameters
-    bool m_randomization;
-    uint32_t m_block_size_bytes;
-    uint32_t m_block_size_bits;
-    uint32_t m_memory_size_bits;
+private:
+  // configuration parameters
+  bool m_randomization;
+  uint32_t m_block_size_bytes;
+  uint32_t m_block_size_bits;
+  uint32_t m_memory_size_bits;
 
-    bool m_warmup_enabled = false;
-    bool m_cooldown_enabled = false;
-    memory::SimpleMemory *m_phys_mem;
-    const bool m_access_backing_store;
+  bool m_warmup_enabled = false;
+  bool m_cooldown_enabled = false;
+  memory::SimpleMemory *m_phys_mem;
+  const bool m_access_backing_store;
 
-    //std::vector<Network *> m_networks;
-    std::vector<std::unique_ptr<Network>> m_networks;
-    std::vector<AbstractController *> m_abs_cntrl_vec;
-    Cycles m_start_cycle;
+  // std::vector<Network *> m_networks;
+  std::vector<std::unique_ptr<Network>> m_networks;
+  std::vector<AbstractController *> m_abs_cntrl_vec;
+  Cycles m_start_cycle;
 
-    std::unordered_map<MachineID, unsigned> machineToNetwork;
-    std::unordered_map<RequestorID, unsigned> requestorToNetwork;
-    std::unordered_map<unsigned, std::vector<AbstractController*>> netCntrls;
+  std::unordered_map<MachineID, unsigned> machineToNetwork;
+  std::unordered_map<RequestorID, unsigned> requestorToNetwork;
+  std::unordered_map<unsigned, std::vector<AbstractController *>> netCntrls;
 
-    std::unique_ptr<ProtocolInfo> protocolInfo;
+  std::unique_ptr<ProtocolInfo> protocolInfo;
 
-  public:
-    Profiler* m_profiler;
-    CacheRecorder* m_cache_recorder;
-    std::vector<std::map<uint32_t, AbstractController *> > m_abstract_controls;
-    std::map<MachineType, uint32_t> m_num_controllers;
+public:
+  Profiler *m_profiler;
+  CacheRecorder *m_cache_recorder;
+  std::vector<std::map<uint32_t, AbstractController *>> m_abstract_controls;
+  std::map<MachineType, uint32_t> m_num_controllers;
 
-    // These are auto-generated by SLICC based on the built protocol.
-    int MachineType_base_count(const MachineType& obj);
-    int MachineType_base_number(const MachineType& obj);
+  // Expose registered abstract controllers so helper components (e.g.,
+  // multi-cache routing sequencers) can resolve version numbers to
+  // controller pointers without needing to duplicate registration logic.
+  const std::vector<AbstractController *> &getAbstractControllers() const {
+    return m_abs_cntrl_vec;
+  }
+
+  // These are auto-generated by SLICC based on the built protocol.
+  int MachineType_base_count(const MachineType &obj);
+  int MachineType_base_number(const MachineType &obj);
 };
 
 } // namespace ruby
