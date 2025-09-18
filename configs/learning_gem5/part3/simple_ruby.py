@@ -46,7 +46,7 @@ from m5.objects import *
 m5.util.addToPath("../../")
 from common.FileSystemConfig import config_filesystem
 
-# You can import ruby_caches_MI_example to use the MI_example protocol instead
+# You can import ruby_caches_MI_example to use the  protocol instead
 # of the MSI protocol
 from msi_caches import MyCacheSystem
 

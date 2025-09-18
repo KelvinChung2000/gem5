@@ -176,6 +176,17 @@ PySource('gem5.components.cachehierarchies.ruby.caches.mi_example',
     'dma_controller.py')
 PySource('gem5.components.cachehierarchies.ruby.caches.mi_example',
     'gem5/components/cachehierarchies/ruby/caches/mi_example/l1_cache.py')
+
+PySource('gem5.components.cachehierarchies.ruby.caches.dragon',
+    'gem5/components/cachehierarchies/ruby/caches/dragon/__init__.py')
+PySource('gem5.components.cachehierarchies.ruby.caches.dragon',
+    'gem5/components/cachehierarchies/ruby/caches/dragon/directory.py')
+PySource('gem5.components.cachehierarchies.ruby.caches.dragon',
+    'gem5/components/cachehierarchies/ruby/caches/dragon/'
+    'dma_controller.py')
+PySource('gem5.components.cachehierarchies.ruby.caches.dragon',
+    'gem5/components/cachehierarchies/ruby/caches/dragon/l1_cache.py')
+
 PySource('gem5.components.cachehierarchies.ruby.caches.viper',
     'gem5/components/cachehierarchies/ruby/caches/viper/__init__.py')
 PySource('gem5.components.cachehierarchies.ruby.caches.viper',

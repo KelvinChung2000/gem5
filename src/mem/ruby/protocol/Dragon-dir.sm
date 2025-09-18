@@ -1,0 +1,565 @@
+/*
+ * Copyright (c) 2024 Dragon Protocol Implementation
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met: redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer;
+ * redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution;
+ * neither the name of the copyright holders nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * This file implements the Dragon protocol directory controller.
+ *
+ * Dragon protocol directory responsibilities:
+ * 1. Track ownership and sharing information for cache blocks
+ * 2. Forward requests to appropriate caches
+ * 3. Coordinate UPDATE message distribution for update-based coherence
+ * 4. Handle memory requests and responses
+ *
+ * Dragon directory states (simplified from MOESI):
+ * - I: Invalid/Not present in any cache
+ * - E: Exclusive in one cache (clean)
+ * - S: Shared in multiple caches (clean)
+ * - M: Modified in one cache (dirty)
+ * - SM: Shared-modified (one owner, possibly other sharers)
+ */
+
+machine(MachineType:Directory, "Dragon Protocol Directory Controller")
+ : DirectoryMemory * directory;
+   Cycles to_memory_controller_latency := 1;
+   Cycles from_memory_controller_latency := 2;
+
+   // Message Queues - simplified from MOESI structure
+   MessageBuffer * forwardFromDir, network="To", virtual_network="3",
+         vnet_type="forward";
+   MessageBuffer * responseFromDir, network="To", virtual_network="4",
+         vnet_type="response";
+   MessageBuffer * dmaResponseFromDir, network="To", virtual_network="1",
+         vnet_type="response";
+
+   MessageBuffer * unblockToDir, network="From", virtual_network="5",
+         vnet_type="unblock";
+   MessageBuffer * responseToDir, network="From", virtual_network="4",
+         vnet_type="response";
+   MessageBuffer * requestToDir, network="From", virtual_network="2",
+         vnet_type="request";
+   MessageBuffer * dmaRequestToDir, network="From", virtual_network="0",
+         vnet_type="request";
+
+   MessageBuffer * requestToMemory;
+   MessageBuffer * responseFromMemory;
+{
+  // DRAGON DIRECTORY STATES
+  state_declaration(State, desc="Directory states", default="Directory_State_I") {
+    // Base states
+    I,  AccessPermission:Read_Write, desc="Invalid, not present in any cache";
+    E,  AccessPermission:Read_Write, desc="Exclusive in one cache";
+    S,  AccessPermission:Read_Only,  desc="Shared in multiple caches (clean)";
+    M,  AccessPermission:Read_Write, desc="Modified in one cache";
+    SM, AccessPermission:Read_Write, desc="Shared-modified (owner + sharers)";
+
+    // Transient states for memory operations
+    IM,  AccessPermission:Busy, desc="Invalid, waiting for memory data";
+    SM_A, AccessPermission:Busy, desc="SM waiting for update acknowledgments";
+
+    // Transient states for requests in progress
+    IS_A, AccessPermission:Busy, desc="Invalid to Shared, waiting for acks";
+    IM_A, AccessPermission:Busy, desc="Invalid to Modified, waiting for acks";
+    MS_A, AccessPermission:Busy, desc="Modified to Shared, waiting for acks";
+
+    // DMA states (simplified)
+    DMA_R, AccessPermission:Busy, desc="DMA read in progress";
+    DMA_W, AccessPermission:Busy, desc="DMA write in progress";
+  }
+
+  // EVENTS
+  enumeration(Event, desc="Directory events") {
+    // Cache request events
+    GETX,                desc="GETX request from cache";
+    GETS,                desc="GETS request from cache";
+    PUTX,                desc="PUTX replacement from cache";
+    UPDATE,              desc="UPDATE request from cache";
+
+    // Response events
+    Data,                desc="Data response from cache";
+    Ack,                 desc="Acknowledgment from cache";
+    Update_Ack,          desc="UPDATE acknowledgment from cache";
+    Unblock,             desc="Unblock message from cache";
+
+    // Memory events
+    Memory_Data,         desc="Data from memory";
+    Memory_Ack,          desc="Acknowledgment from memory";
+
+    // DMA events
+    DMA_READ,            desc="DMA read request";
+    DMA_WRITE,           desc="DMA write request";
+  }
+
+  // DIRECTORY ENTRY STRUCTURE
+  structure(Entry, desc="Directory entry", interface="AbstractCacheEntry", main="false") {
+    State DirectoryState,    desc="Directory state";
+    NetDest Sharers,         desc="Set of caches that have block";
+    MachineID Owner,         desc="ID of cache with exclusive/modified copy";
+    bool OwnerValid, default="false", desc="Owner field is valid";
+  }
+
+  // TBE STRUCTURE for outstanding transactions
+  structure(TBE, desc="Transaction Buffer Entry") {
+    Addr PhysicalAddress,    desc="Physical address";
+    State TBEState,          desc="Transient state";
+    MachineID Requestor,     desc="Original requestor";
+    NetDest Sharers,         desc="Caches to forward requests to";
+    DataBlock DataBlk,       desc="Data block";
+    int NumPendingMsgs, default="0", desc="Number of pending responses";
+    bool Dirty, default="false", desc="Data is dirty";
+  }
+
+  structure(TBETable, external="yes") {
+    TBE lookup(Addr);
+    void allocate(Addr);
+    void deallocate(Addr);
+    bool isPresent(Addr);
+  }
+
+  TBETable TBEs, template="<Directory_TBE>", constructor="m_number_of_TBEs";
+
+  // INTERFACE FUNCTIONS
+  Tick clockEdge();
+  void set_cache_entry(AbstractCacheEntry b);
+  void unset_cache_entry();
+  void set_tbe(TBE a);
+  void unset_tbe();
+  void wakeUpBuffers(Addr a);
+
+  Entry getDirectoryEntry(Addr addr), return_by_pointer="yes" {
+    Entry dir_entry := static_cast(Entry, "pointer", directory[addr]);
+    if (is_valid(dir_entry)) {
+      return dir_entry;
+    }
+    dir_entry := static_cast(Entry, "pointer", directory.allocate(addr, new Entry));
+    return dir_entry;
+  }
+
+  State getState(TBE tbe, Addr addr) {
+    if (is_valid(tbe)) {
+      return tbe.TBEState;
+    } else if (directory.isPresent(addr)) {
+      return getDirectoryEntry(addr).DirectoryState;
+    }
+    return State:I;
+  }
+
+  void setState(TBE tbe, Addr addr, State state) {
+    if (is_valid(tbe)) {
+      tbe.TBEState := state;
+    }
+    if (directory.isPresent(addr)) {
+      getDirectoryEntry(addr).DirectoryState := state;
+    }
+  }
+
+  AccessPermission getAccessPermission(Addr addr) {
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      return Directory_State_to_permission(tbe.TBEState);
+    }
+    if(directory.isPresent(addr)) {
+      return Directory_State_to_permission(getDirectoryEntry(addr).DirectoryState);
+    }
+    return AccessPermission:NotPresent;
+  }
+
+  void setAccessPermission(Addr addr, State state) {
+    if (directory.isPresent(addr)) {
+      getDirectoryEntry(addr).changePermission(Directory_State_to_permission(state));
+    }
+  }
+
+  void functionalRead(Addr addr, Packet *pkt) {
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      testAndRead(addr, tbe.DataBlk, pkt);
+    } else {
+      functionalMemoryRead(pkt);
+    }
+  }
+
+  int functionalWrite(Addr addr, Packet *pkt) {
+    int num_functional_writes := 0;
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      num_functional_writes := num_functional_writes +
+        testAndWrite(addr, tbe.DataBlk, pkt);
+    }
+    num_functional_writes := num_functional_writes + functionalMemoryWrite(pkt);
+    return num_functional_writes;
+  }
+
+  // OUTPUT PORTS
+  out_port(forwardNetwork_out, RequestMsg, forwardFromDir);
+  out_port(responseNetwork_out, ResponseMsg, responseFromDir);
+  out_port(memQueue_out, MemoryMsg, requestToMemory);
+  out_port(dmaResponseNetwork_out, ResponseMsg, dmaResponseFromDir);
+
+  // INPUT PORTS
+
+  // Memory response port
+  in_port(memQueue_in, MemoryMsg, responseFromMemory, rank = 1) {
+    if (memQueue_in.isReady(clockEdge())) {
+      peek(memQueue_in, MemoryMsg) {
+        TBE tbe := TBEs[in_msg.addr];
+        Entry cache_entry := getDirectoryEntry(in_msg.addr);
+
+        if (in_msg.Type == MemoryRequestType:MEMORY_READ) {
+          trigger(Event:Memory_Data, in_msg.addr, tbe);
+        } else if (in_msg.Type == MemoryRequestType:MEMORY_WB) {
+          trigger(Event:Memory_Ack, in_msg.addr, tbe);
+        } else {
+          DPRINTF(RubySlicc, "%s\n", in_msg.Type);
+          error("Invalid message");
+        }
+      }
+    }
+  }
+
+  // Unblock messages from caches
+  in_port(unblockNetwork_in, ResponseMsg, unblockToDir, rank = 2) {
+    if (unblockNetwork_in.isReady(clockEdge())) {
+      peek(unblockNetwork_in, ResponseMsg) {
+        TBE tbe := TBEs[in_msg.addr];
+        Entry cache_entry := getDirectoryEntry(in_msg.addr);
+        trigger(Event:Unblock, in_msg.addr, tbe);
+      }
+    }
+  }
+
+  // Response messages from caches
+  in_port(responseNetwork_in, ResponseMsg, responseToDir, rank = 3) {
+    if (responseNetwork_in.isReady(clockEdge())) {
+      peek(responseNetwork_in, ResponseMsg) {
+        TBE tbe := TBEs[in_msg.addr];
+        Entry cache_entry := getDirectoryEntry(in_msg.addr);
+
+        if (in_msg.Type == CoherenceResponseType:DATA) {
+          trigger(Event:Data, in_msg.addr, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:ACK) {
+          trigger(Event:Ack, in_msg.addr, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:UPDATE_ACK) {
+          trigger(Event:Update_Ack, in_msg.addr, tbe);
+        } else {
+          error("Invalid response type");
+        }
+      }
+    }
+  }
+
+  // Request messages from caches
+  in_port(requestNetwork_in, RequestMsg, requestToDir, rank = 4) {
+    if (requestNetwork_in.isReady(clockEdge())) {
+      peek(requestNetwork_in, RequestMsg) {
+        TBE tbe := TBEs[in_msg.addr];
+        Entry cache_entry := getDirectoryEntry(in_msg.addr);
+
+        if (in_msg.Type == CoherenceRequestType:GETS) {
+          trigger(Event:GETS, in_msg.addr, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:GETX) {
+          trigger(Event:GETX, in_msg.addr, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:PUTX) {
+          trigger(Event:PUTX, in_msg.addr, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:UPDATE) {
+          trigger(Event:UPDATE, in_msg.addr, tbe);
+        } else {
+          error("Invalid request type");
+        }
+      }
+    }
+  }
+
+  // DMA requests
+  in_port(dmaRequestQueue_in, RequestMsg, dmaRequestToDir, rank = 0) {
+    if (dmaRequestQueue_in.isReady(clockEdge())) {
+      peek(dmaRequestQueue_in, RequestMsg) {
+        TBE tbe := TBEs[in_msg.addr];
+        Entry cache_entry := getDirectoryEntry(in_msg.addr);
+
+        if (in_msg.Type == CoherenceRequestType:DMA_READ) {
+          trigger(Event:DMA_READ, in_msg.addr, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:DMA_WRITE) {
+          trigger(Event:DMA_WRITE, in_msg.addr, tbe);
+        } else {
+          error("Invalid DMA request type");
+        }
+      }
+    }
+  }
+
+  // ACTIONS
+
+  action(a_sendReadRequest, "a", desc="Send read request to memory") {
+    peek(requestNetwork_in, RequestMsg) {
+      enqueue(memQueue_out, MemoryMsg, to_memory_controller_latency) {
+        out_msg.addr := address;
+        out_msg.Type := MemoryRequestType:MEMORY_READ;
+        out_msg.Sender := machineID;
+        DPRINTF(RubySlicc, "%s\n", out_msg);
+      }
+    }
+  }
+
+  action(d_sendDataToRequestor, "d", desc="Send data to requestor") {
+    peek(memQueue_in, MemoryMsg) {
+      enqueue(responseNetwork_out, ResponseMsg, from_memory_controller_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(getDirectoryEntry(address).Owner);
+        out_msg.DataBlk := in_msg.DataBlk;
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+    }
+  }
+
+  action(e_sendDataToRequestorFromTBE, "e", desc="Send data to requestor from TBE") {
+    enqueue(responseNetwork_out, ResponseMsg, from_memory_controller_latency) {
+      assert(is_valid(tbe));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceResponseType:DATA;
+      out_msg.Sender := machineID;
+      out_msg.Destination.add(tbe.Requestor);
+      out_msg.DataBlk := tbe.DataBlk;
+      out_msg.MessageSize := MessageSizeType:Response_Data;
+    }
+  }
+
+  action(f_forwardRequest, "f", desc="Forward request to owner") {
+    peek(requestNetwork_in, RequestMsg) {
+      enqueue(forwardNetwork_out, RequestMsg, 1) {
+        out_msg.addr := address;
+        out_msg.Type := in_msg.Type;
+        out_msg.Requestor := in_msg.Requestor;
+        out_msg.Destination.add(getDirectoryEntry(address).Owner);
+        out_msg.MessageSize := MessageSizeType:Forwarded_Control;
+      }
+    }
+  }
+
+  // Dragon-specific action: Forward UPDATE to all sharers
+  action(fu_forwardUpdate, "fu", desc="Forward UPDATE to all sharers") {
+    peek(requestNetwork_in, RequestMsg) {
+      enqueue(forwardNetwork_out, RequestMsg, 1) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:UPDATE;
+        out_msg.Requestor := in_msg.Requestor;
+        out_msg.Destination := getDirectoryEntry(address).Sharers;
+        out_msg.DataBlk := in_msg.DataBlk;
+        out_msg.MessageSize := MessageSizeType:Request_Control;
+      }
+    }
+  }
+
+  action(i_allocateTBE, "i", desc="Allocate TBE") {
+    peek(requestNetwork_in, RequestMsg) {
+      check_allocate(TBEs);
+      TBEs.allocate(address);
+      set_tbe(TBEs[address]);
+      tbe.PhysicalAddress := address;
+      tbe.Requestor := in_msg.Requestor;
+    }
+  }
+
+  action(s_deallocateTBE, "s", desc="Deallocate TBE") {
+    TBEs.deallocate(address);
+    unset_tbe();
+  }
+
+  action(l_popIncomingRequestQueue, "l", desc="Pop incoming request queue") {
+    requestNetwork_in.dequeue(clockEdge());
+  }
+
+  action(m_popIncomingResponseQueue, "m", desc="Pop incoming response queue") {
+    responseNetwork_in.dequeue(clockEdge());
+  }
+
+  action(n_popMemQueue, "n", desc="Pop memory queue") {
+    memQueue_in.dequeue(clockEdge());
+  }
+
+  action(o_popIncomingUnblockQueue, "o", desc="Pop incoming unblock queue") {
+    unblockNetwork_in.dequeue(clockEdge());
+  }
+
+  action(p_popDMARequestQueue, "p", desc="Pop DMA request queue") {
+    dmaRequestQueue_in.dequeue(clockEdge());
+  }
+
+  action(uu_updateSharers, "uu", desc="Update sharers list") {
+    peek(requestNetwork_in, RequestMsg) {
+      getDirectoryEntry(address).Sharers.add(in_msg.Requestor);
+    }
+  }
+
+  action(uw_updateOwner, "uw", desc="Update owner") {
+    peek(requestNetwork_in, RequestMsg) {
+      getDirectoryEntry(address).Owner := in_msg.Requestor;
+      getDirectoryEntry(address).OwnerValid := true;
+    }
+  }
+
+  action(ur_removeSharer, "ur", desc="Remove sharer") {
+    peek(requestNetwork_in, RequestMsg) {
+      getDirectoryEntry(address).Sharers.remove(in_msg.Requestor);
+    }
+  }
+
+  action(udr_removeOwner, "udr", desc="Remove owner") {
+    getDirectoryEntry(address).OwnerValid := false;
+  }
+
+  action(kd_wakeUpDependents, "kd", desc="Wake up dependents") {
+    wakeUpBuffers(address);
+  }
+
+  // DRAGON PROTOCOL TRANSITIONS
+
+  // Transitions from Invalid (I)
+  transition(I, GETS, IS_A) {
+    uu_updateSharers;
+    i_allocateTBE;
+    a_sendReadRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(I, GETX, IM_A) {
+    uw_updateOwner;
+    i_allocateTBE;
+    a_sendReadRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(I, Memory_Data, S) {
+    d_sendDataToRequestor;
+    s_deallocateTBE;
+    n_popMemQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Transitions from Exclusive (E)
+  transition(E, GETS, S) {
+    uu_updateSharers;
+    f_forwardRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(E, GETX, M) {
+    uw_updateOwner;
+    f_forwardRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  // Transitions from Shared (S)
+  transition(S, GETS, S) {
+    uu_updateSharers;
+    f_forwardRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(S, GETX, M) {
+    uw_updateOwner;
+    f_forwardRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  // Dragon-specific: UPDATE in shared state
+  transition(S, UPDATE, SM) {
+    fu_forwardUpdate;
+    l_popIncomingRequestQueue;
+  }
+
+  // Transitions from Modified (M)
+  transition(M, GETS, SM) {
+    uu_updateSharers;
+    f_forwardRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(M, GETX, M) {
+    uw_updateOwner;
+    f_forwardRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(M, PUTX, I) {
+    udr_removeOwner;
+    l_popIncomingRequestQueue;
+  }
+
+  // Transitions from Shared-Modified (SM) - Dragon-specific
+  transition(SM, GETS, SM) {
+    uu_updateSharers;
+    f_forwardRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(SM, GETX, M) {
+    uw_updateOwner;
+    f_forwardRequest;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(SM, UPDATE, SM) {
+    fu_forwardUpdate;
+    l_popIncomingRequestQueue;
+  }
+
+  transition(SM, PUTX, S) {
+    udr_removeOwner;
+    l_popIncomingRequestQueue;
+  }
+
+  // Response handling (simplified)
+  transition({IS_A, IM_A, MS_A, SM_A}, {Data, Ack, Update_Ack}) {
+    m_popIncomingResponseQueue;
+  }
+
+  transition({IS_A, IM_A, MS_A, SM_A, E, S, M, SM}, Unblock) {
+    o_popIncomingUnblockQueue;
+  }
+
+  // DMA handling (simplified)
+  transition({I, E, S, M, SM}, {DMA_READ, DMA_WRITE}) {
+    p_popDMARequestQueue;
+  }
+
+  // Memory responses for transient states
+  transition({IS_A, IM_A}, Memory_Data) {
+    e_sendDataToRequestorFromTBE;
+    s_deallocateTBE;
+    n_popMemQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition({MS_A, SM_A}, Memory_Ack) {
+    s_deallocateTBE;
+    n_popMemQueue;
+    kd_wakeUpDependents;
+  }
+}

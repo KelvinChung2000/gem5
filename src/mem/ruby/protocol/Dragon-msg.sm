@@ -1,0 +1,133 @@
+/*
+ * Copyright (c) 2024 Dragon Protocol Implementation
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met: redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer;
+ * redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution;
+ * neither the name of the copyright holders nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * This file contains the message definitions for the Dragon cache coherence protocol.
+ *
+ * Dragon is an update-based protocol with four states:
+ * - Exclusive-clean (E): Single copy, clean
+ * - Shared-clean (SC): Multiple copies, clean
+ * - Shared-modified (SM): Multiple copies, this cache is owner
+ * - Modified (M): Single copy, dirty
+ *
+ * The key difference from invalidation-based protocols (MESI) is that Dragon
+ * uses UPDATE messages to propagate writes rather than invalidating copies.
+ */
+
+// CoherenceRequestType - extends MESI with UPDATE support
+enumeration(CoherenceRequestType, desc="Dragon protocol request types") {
+  // Standard request types (reused from MESI)
+  GETX,      desc="Get eXclusive";
+  GETS,      desc="Get Shared";
+  GET_INSTR, desc="Get Instruction";
+  PUTX,      desc="Replacement message";
+  INV,       desc="INValidate";
+
+  // Dragon-specific UPDATE messages
+  UPDATE,    desc="Update data in all cached copies";
+
+  // Acknowledgments and control
+  WB_ACK,    desc="Writeback ack";
+
+  // DMA support
+  DMA_READ,  desc="DMA Read";
+  DMA_WRITE, desc="DMA Write";
+}
+
+// CoherenceResponseType - extends MESI with UPDATE responses
+enumeration(CoherenceResponseType, desc="Dragon protocol response types") {
+  // Standard response types (reused from MESI)
+  DATA,           desc="Data block for cache in S state";
+  DATA_EXCLUSIVE, desc="Data block for cache in E/M state";
+  MEMORY_DATA,    desc="Data block from / to main memory";
+  ACK,            desc="Generic acknowledgment";
+
+  // Dragon-specific UPDATE responses
+  UPDATE_ACK,     desc="Acknowledgment for UPDATE message";
+
+  // Memory and control responses
+  MEMORY_ACK,     desc="Ack from memory controller";
+  WB_ACK,         desc="Writeback ack";
+  UNBLOCK,        desc="Unblock message";
+  EXCLUSIVE_UNBLOCK, desc="Exclusive unblock";
+}
+
+// RequestMsg - reuses MESI structure with Dragon semantics
+structure(RequestMsg, desc="Dragon protocol request message", interface="Message") {
+  Addr addr,                    desc="Physical address for this request";
+  CoherenceRequestType Type,    desc="Type of request (GetS, GetX, UPDATE, etc)";
+  RubyAccessMode AccessMode,    desc="User/supervisor access type";
+  MachineID Requestor,          desc="What component sent request";
+  NetDest Destination,          desc="What components receive the request";
+  MessageSizeType MessageSize,  desc="Size category of the message";
+  DataBlock DataBlk,            desc="Data for the cache line (for PUTX/UPDATE)";
+  int Len;
+  bool Dirty, default="false",  desc="Dirty bit";
+  PrefetchBit Prefetch,         desc="Is this a prefetch request";
+
+  bool functionalRead(Packet *pkt) {
+    // PUTX and UPDATE messages contain data blocks
+    if (Type == CoherenceRequestType:PUTX ||
+        Type == CoherenceRequestType:UPDATE) {
+        return testAndRead(addr, DataBlk, pkt);
+    }
+    return false;
+  }
+
+  bool functionalWrite(Packet *pkt) {
+    // All messages with data blocks can be functionally written
+    return testAndWrite(addr, DataBlk, pkt);
+  }
+}
+
+// ResponseMsg - reuses MESI structure with Dragon UPDATE_ACK support
+structure(ResponseMsg, desc="Dragon protocol response message", interface="Message") {
+  Addr addr,                    desc="Physical address for this request";
+  CoherenceResponseType Type,   desc="Type of response (Ack, Data, UPDATE_ACK, etc)";
+  MachineID Sender,             desc="What component sent the data";
+  NetDest Destination,          desc="Node to whom the data is sent";
+  DataBlock DataBlk,            desc="Data for the cache line";
+  bool Dirty, default="false",  desc="Dirty bit";
+  int AckCount, default="0",    desc="Number of acks in this message";
+  MessageSizeType MessageSize,  desc="Size category of the message";
+
+  bool functionalRead(Packet *pkt) {
+    // Valid data block is present in messages with data
+    if (Type == CoherenceResponseType:DATA ||
+        Type == CoherenceResponseType:DATA_EXCLUSIVE ||
+        Type == CoherenceResponseType:MEMORY_DATA) {
+        return testAndRead(addr, DataBlk, pkt);
+    }
+    return false;
+  }
+
+  bool functionalWrite(Packet *pkt) {
+    // All messages with data blocks can be functionally written
+    return testAndWrite(addr, DataBlk, pkt);
+  }
+}

@@ -11,7 +11,6 @@
 #include "base/logging.hh"
 #include "base/str.hh"
 #include "base/trace.hh"
-// #include "debug/RubySystem.hh"
 #include "debug/RubyPCRoutingBridge.hh"
 #include "mem/ruby/system/RubySystem.hh"
 #include "mem/ruby/system/Sequencer.hh"
@@ -108,8 +107,6 @@ Port &PCRoutingBridge::getPort(const std::string &if_name, PortID idx) {
   }
 }
 
-// Target sequencers are now connected via ports - no explicit add method needed
-
 void PCRoutingBridge::regStats() {
   SimObject::regStats();
 
@@ -157,8 +154,8 @@ bool PCRoutingBridge::handleRequest(PacketPtr pkt) {
     // For atomic operations, use address-based routing instead of PC-based
     if (pkt->cmd == MemCmd::LoadLockedReq || pkt->cmd == MemCmd::StoreCondReq) {
       // Route atomic operations by address to ensure
-      // LoadLocked/StoreConditional pairs go to the same sequencer/cache for
-      // atomicity
+      // LoadLocked/StoreConditional pairs go to the same sequencer/cache
+      // for atomicity
       selected_sequencer = selectSequencerByAddress(pkt->getAddr());
     } else if (m_enable_pc_routing && m_num_sequencers > 1) {
       selected_sequencer = selectSequencer(pc);
@@ -189,15 +186,11 @@ bool PCRoutingBridge::handleRequest(PacketPtr pkt) {
       m_sequencer_access_counts_stat[selected_sequencer]++;
   }
 
-  // Debug output
-  if (m_debug_pc_routing) {
-    debugPrintRequest(pkt, selected_sequencer);
-  }
-
   if (m_debug_pc_routing) {
     DPRINTF(RubyPCRoutingBridge,
-            "Bridge routing request to sequencer %d (PC: 0x%llx, has_PC: %s)",
-            selected_sequencer, pc, has_pc ? "yes" : "no");
+            "Bridge routing request to sequencer %d (PC: 0x%llx, has_PC: %s) "
+            "cmd=%s",
+            selected_sequencer, pc, has_pc ? "yes" : "no", pkt->cmd.toString());
   }
 
   // Forward request to selected sequencer
@@ -225,8 +218,8 @@ bool PCRoutingBridge::handleRequest(PacketPtr pkt) {
   }
 
   DPRINTF(RubyPCRoutingBridge,
-          "PCRoutingBridge: Forwarded timing request to sequencer %d, success: "
-          "%s, outstanding: %d",
+          "PCRoutingBridge: Forwarded timing request to sequencer %d, "
+          "success: %s, outstanding: %d",
           selected_sequencer, success ? "yes" : "no", outstandingRequests);
 
   return success;
@@ -274,33 +267,6 @@ int PCRoutingBridge::selectSequencerByAddress(Addr addr) const {
   return target_sequencer;
 }
 
-bool PCRoutingBridge::extractPC(PacketPtr pkt, Addr &pc) const {
-  // Extract PC from packet's request
-  if (pkt && pkt->req && pkt->req->hasPC()) {
-    pc = pkt->req->getPC();
-    return true;
-  }
-  return false;
-}
-
-bool PCRoutingBridge::isValidSequencerIndex(int index) const {
-  return index >= 0 && index < m_num_sequencers &&
-         index < sequencerPorts.size() && sequencerPorts[index] != nullptr;
-}
-
-ruby::Sequencer *PCRoutingBridge::getTargetSequencer(int index) const {
-  // Sequencers are now connected via ports, not stored directly
-  return nullptr;
-}
-
-void PCRoutingBridge::debugPrintRequest(PacketPtr pkt,
-                                        int selected_sequencer) const {
-  Addr pc = pkt->req->hasPC() ? pkt->req->getPC() : 0;
-  DPRINTF(RubyPCRoutingBridge,
-          "PCRoutingBridge: addr=0x%llx pc=0x%llx sequencer=%d cmd=%s",
-          pkt->getAddr(), pc, selected_sequencer, pkt->cmd.toString());
-}
-
 void PCRoutingBridge::printStats(std::ostream &out) const {
   out << "PCRoutingBridge Statistics:\n";
   out << "  Total requests: " << m_total_requests << "\n";
@@ -331,8 +297,7 @@ Tick PCRoutingBridge::CpuSidePort::recvAtomic(PacketPtr pkt) {
   if (pkt->isRead() || pkt->isWrite()) {
     // This is a data memory request - route using PC-based selection
     Addr pc = 0;
-    bool has_pc = bridge->extractPC(pkt, pc);
-    int target_sequencer = has_pc ? bridge->selectSequencer(pc) : 0;
+    int target_sequencer = pkt->req->hasPC() ? bridge->selectSequencer(pc) : 0;
 
     DPRINTF(RubyPCRoutingBridge,
             "PCRoutingBridge: Atomic data request, routing to sequencer %d",
@@ -354,21 +319,9 @@ void PCRoutingBridge::CpuSidePort::recvFunctional(PacketPtr pkt) {
   if (pkt->isRead() || pkt->isWrite()) {
     // This is a data memory request - route using PC-based selection
     Addr pc = 0;
-    bool has_pc = bridge->extractPC(pkt, pc);
-    int target_sequencer = has_pc ? bridge->selectSequencer(pc) : 0;
-
-    // DPRINTF(
-    //     RubyPCRoutingBridge,
-    //     "PCRoutingBridge: Functional data request, routing to sequencer
-    //     %d\n", target_sequencer);
-
+    int target_sequencer = pkt->req->hasPC() ? bridge->selectSequencer(pc) : 0;
     bridge->sequencerPorts[target_sequencer]->sendFunctional(pkt);
   } else {
-    // Non-data request - forward to primary sequencer
-    // DPRINTF(RubyPCRoutingBridge, "PCRoutingBridge: Functional non-data "
-    //                              "request, forwarding to primary
-    //                              sequencer\n");
-
     bridge->sequencerPorts[0]->sendFunctional(pkt);
   }
 }
@@ -464,7 +417,7 @@ void PCRoutingBridge::SequencerSidePort::recvReqRetry() {
 
     // Extract PC and route to appropriate sequencer
     Addr pc = 0;
-    bool has_pc = bridge->extractPC(pkt, pc);
+    bool has_pc = pkt->req->hasPC();
     int target_sequencer = has_pc ? bridge->selectSequencer(pc) : 0;
 
     // Only retry if this is the right sequencer

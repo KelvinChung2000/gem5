@@ -1,0 +1,854 @@
+/*
+ * Copyright (c) 2024 Dragon Protocol Implementation
+ * All rights reserved.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions are
+ * met: redistributions of source code must retain the above copyright
+ * notice, this list of conditions and the following disclaimer;
+ * redistributions in binary form must reproduce the above copyright
+ * notice, this list of conditions and the following disclaimer in the
+ * documentation and/or other materials provided with the distribution;
+ * neither the name of the copyright holders nor the names of its
+ * contributors may be used to endorse or promote products derived from
+ * this software without specific prior written permission.
+ *
+ * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+ * "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+ * LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+ * A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+ * OWNER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+ * SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+ * LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+ * DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+ * THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+ * (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+ * OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+ */
+
+/**
+ * This file implements the Dragon cache coherence protocol cache controller.
+ *
+ * Dragon is an update-based protocol with four states:
+ * - Exclusive-clean (E): Single copy, clean
+ * - Shared-clean (SC): Multiple copies, clean
+ * - Shared-modified (SM): Multiple copies, this cache is owner
+ * - Modified (M): Single copy, dirty
+ *
+ * Key differences from MESI:
+ * 1. Uses UPDATE messages instead of invalidation for writes to shared blocks
+ * 2. SC state instead of standard S state - distinguishes clean shared copies
+ * 3. SM state for the owner of shared modified data
+ * 4. Maintains coherence through updates rather than invalidation
+ */
+
+machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
+ : Sequencer * sequencer;
+   CacheMemory * L1Icache;
+   CacheMemory * L1Dcache;
+   RubyPrefetcher * prefetcher;
+   int l2_select_num_bits;
+   Cycles l1_request_latency := 2;
+   Cycles l1_response_latency := 2;
+   Cycles to_l2_latency := 1;
+   bool send_evictions;
+   bool enable_prefetch := "False";
+
+   // Message Queues - reuse MESI structure
+   MessageBuffer * requestFromL1Cache, network="To", virtual_network="0",
+        vnet_type="request";
+   MessageBuffer * responseFromL1Cache, network="To", virtual_network="1",
+        vnet_type="response";
+   MessageBuffer * unblockFromL1Cache, network="To", virtual_network="2",
+        vnet_type="unblock";
+
+   MessageBuffer * requestToL1Cache, network="From", virtual_network="2",
+        vnet_type="request";
+   MessageBuffer * responseToL1Cache, network="From", virtual_network="1",
+        vnet_type="response";
+
+   MessageBuffer * optionalQueue;
+   MessageBuffer * mandatoryQueue;
+{
+  // DRAGON STATES
+  state_declaration(State, desc="Dragon cache states", default="L1Cache_State_I") {
+    // Base Dragon states
+    NP, AccessPermission:Invalid, desc="Not present in cache";
+    I, AccessPermission:Invalid, desc="Invalid";
+    E, AccessPermission:Read_Write, desc="Exclusive-clean (single copy, clean)";
+    SC, AccessPermission:Read_Only, desc="Shared-clean (multiple copies, clean)";
+    SM, AccessPermission:Read_Write, desc="Shared-modified (multiple copies, owner)";
+    M, AccessPermission:Read_Write, desc="Modified (single copy, dirty)", format="!b";
+
+    // Transient States for memory requests
+    IS, AccessPermission:Busy, desc="Issued GETS, waiting for response";
+    IM, AccessPermission:Busy, desc="Issued GETX, waiting for response";
+    SM_A, AccessPermission:Busy, desc="SM waiting for update acknowledgments";
+
+    // Transient states for replacements
+    EI, AccessPermission:Busy, desc="E replacing, waiting for ACK";
+    MI, AccessPermission:Busy, desc="M replacing, waiting for ACK";
+    SMI, AccessPermission:Busy, desc="SM replacing, waiting for ACK";
+    SCI, AccessPermission:Busy, desc="SC replacing, waiting for ACK";
+
+    // Transient UPDATE states
+    SC_U, AccessPermission:Busy, desc="SC receiving UPDATE";
+    E_U, AccessPermission:Busy, desc="E receiving UPDATE (becomes SC)";
+
+    SINK_WB_ACK, AccessPermission:Busy, desc="Sink for WB_ACKs";
+  }
+
+  // EVENTS - extend MESI events with Dragon-specific ones
+  enumeration(Event, desc="Cache events") {
+    // Processor events (reused from MESI)
+    Load,            desc="Load request from processor";
+    Ifetch,          desc="Instruction fetch from processor";
+    Store,           desc="Store request from processor";
+
+    // Network events from directory/other caches
+    Inv,             desc="Invalidate request";
+    Fwd_GETX,        desc="Forwarded GETX from other processor";
+    Fwd_GETS,        desc="Forwarded GETS from other processor";
+    Fwd_GET_INSTR,   desc="Forwarded GET_INSTR from other processor";
+
+    // Dragon-specific UPDATE events
+    Update,          desc="UPDATE message with new data";
+    Update_Ack,      desc="Acknowledgment for UPDATE";
+
+    // Memory responses
+    Data,            desc="Data response for GETS";
+    Data_Exclusive,  desc="Exclusive data response";
+    Data_all_Acks,   desc="Data with all acknowledgments";
+    Ack,             desc="Acknowledgment";
+    Ack_all,         desc="Final acknowledgment";
+    WB_Ack,          desc="Writeback acknowledgment";
+
+    // Internal events
+    L1_Replacement,  desc="L1 cache replacement", format="!r";
+  }
+
+  // CACHE ENTRY STRUCTURE - reuse MESI structure
+  structure(Entry, desc="Cache entry", interface="AbstractCacheEntry") {
+    State CacheState,        desc="cache state";
+    DataBlock DataBlk,       desc="data for the block";
+    bool Dirty, default="false", desc="data is dirty";
+    bool isPrefetch, desc="Set if this block was prefetched";
+  }
+
+  // TBE STRUCTURE - adapted for Dragon with update tracking
+  structure(TBE, desc="Transaction Buffer Entry") {
+    Addr addr,              desc="Physical address";
+    State TBEState,         desc="Transient state";
+    DataBlock DataBlk,      desc="Buffer for data block";
+    bool Dirty, default="false", desc="data is dirty";
+    bool isPrefetch,        desc="Set if caused by prefetch";
+    int pendingAcks, default="0", desc="number of pending acks";
+    int pendingUpdates, default="0", desc="number of pending update acks (Dragon-specific)";
+  }
+
+  structure(TBETable, external="yes") {
+    TBE lookup(Addr);
+    void allocate(Addr);
+    void deallocate(Addr);
+    bool isPresent(Addr);
+  }
+
+  TBETable TBEs, template="<L1Cache_TBE>", constructor="m_number_of_TBEs";
+  int l2_select_low_bit, default="m_ruby_system->getBlockSizeBits()";
+
+  // SLICC INTERFACE FUNCTIONS - reuse MESI patterns
+  Tick clockEdge();
+  Tick cyclesToTicks(Cycles c);
+  Cycles ticksToCycles(Tick t);
+  void set_cache_entry(AbstractCacheEntry a);
+  void unset_cache_entry();
+  void set_tbe(TBE a);
+  void unset_tbe();
+  void wakeUpBuffers(Addr a);
+  void profileMsgDelay(int virtualNetworkType, Cycles c);
+
+  Entry getCacheEntry(Addr addr), return_by_pointer="yes" {
+    Entry L1Dcache_entry := static_cast(Entry, "pointer", L1Dcache[addr]);
+    if(is_valid(L1Dcache_entry)) {
+      return L1Dcache_entry;
+    }
+    Entry L1Icache_entry := static_cast(Entry, "pointer", L1Icache[addr]);
+    return L1Icache_entry;
+  }
+
+  Entry getL1DCacheEntry(Addr addr), return_by_pointer="yes" {
+    Entry L1Dcache_entry := static_cast(Entry, "pointer", L1Dcache[addr]);
+    return L1Dcache_entry;
+  }
+
+  Entry getL1ICacheEntry(Addr addr), return_by_pointer="yes" {
+    Entry L1Icache_entry := static_cast(Entry, "pointer", L1Icache[addr]);
+    return L1Icache_entry;
+  }
+
+  State getState(TBE tbe, Entry cache_entry, Addr addr) {
+    assert((L1Dcache.isTagPresent(addr) && L1Icache.isTagPresent(addr)) == false);
+    if(is_valid(tbe)) {
+      return tbe.TBEState;
+    } else if (is_valid(cache_entry)) {
+      return cache_entry.CacheState;
+    }
+    return State:NP;
+  }
+
+  void setState(TBE tbe, Entry cache_entry, Addr addr, State state) {
+    assert((L1Dcache.isTagPresent(addr) && L1Icache.isTagPresent(addr)) == false);
+    if(is_valid(tbe)) {
+      tbe.TBEState := state;
+    }
+    if (is_valid(cache_entry)) {
+      cache_entry.CacheState := state;
+    }
+  }
+
+  AccessPermission getAccessPermission(Addr addr) {
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      DPRINTF(RubySlicc, "%s\n", L1Cache_State_to_permission(tbe.TBEState));
+      return L1Cache_State_to_permission(tbe.TBEState);
+    }
+
+    Entry cache_entry := getCacheEntry(addr);
+    if(is_valid(cache_entry)) {
+      DPRINTF(RubySlicc, "%s\n", L1Cache_State_to_permission(cache_entry.CacheState));
+      return L1Cache_State_to_permission(cache_entry.CacheState);
+    }
+
+    DPRINTF(RubySlicc, "%s\n", AccessPermission:NotPresent);
+    return AccessPermission:NotPresent;
+  }
+
+  void functionalRead(Addr addr, Packet *pkt) {
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      testAndRead(addr, tbe.DataBlk, pkt);
+    } else {
+      testAndRead(addr, getCacheEntry(addr).DataBlk, pkt);
+    }
+  }
+
+  int functionalWrite(Addr addr, Packet *pkt) {
+    int num_functional_writes := 0;
+    TBE tbe := TBEs[addr];
+    if(is_valid(tbe)) {
+      num_functional_writes := num_functional_writes +
+        testAndWrite(addr, tbe.DataBlk, pkt);
+      return num_functional_writes;
+    }
+    num_functional_writes := num_functional_writes +
+        testAndWrite(addr, getCacheEntry(addr).DataBlk, pkt);
+    return num_functional_writes;
+  }
+
+  void setAccessPermission(Entry cache_entry, Addr addr, State state) {
+    if (is_valid(cache_entry)) {
+      cache_entry.changePermission(L1Cache_State_to_permission(state));
+    }
+  }
+
+  Event mandatory_request_type_to_event(RubyRequestType type) {
+    if (type == RubyRequestType:LD) {
+      return Event:Load;
+    } else if (type == RubyRequestType:IFETCH) {
+      return Event:Ifetch;
+    } else if ((type == RubyRequestType:ST) || (type == RubyRequestType:ATOMIC)) {
+      return Event:Store;
+    } else {
+      error("Invalid RubyRequestType");
+    }
+  }
+
+  int getPendingAcks(TBE tbe) {
+    return tbe.pendingAcks;
+  }
+
+  int getPendingUpdates(TBE tbe) {
+    return tbe.pendingUpdates;
+  }
+
+  // OUTPUT PORTS
+  out_port(requestL1Network_out, RequestMsg, requestFromL1Cache);
+  out_port(responseL1Network_out, ResponseMsg, responseFromL1Cache);
+  out_port(unblockNetwork_out, ResponseMsg, unblockFromL1Cache);
+
+  // INPUT PORTS
+
+  // Response Network - responses to this L1 cache
+  in_port(responseL1Network_in, ResponseMsg, responseToL1Cache, rank = 2) {
+    if (responseL1Network_in.isReady(clockEdge())) {
+      peek(responseL1Network_in, ResponseMsg, block_on="addr") {
+        assert(in_msg.Destination.isElement(machineID));
+
+        Entry cache_entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+
+        if(in_msg.Type == CoherenceResponseType:DATA_EXCLUSIVE) {
+          trigger(Event:Data_Exclusive, in_msg.addr, cache_entry, tbe);
+        } else if(in_msg.Type == CoherenceResponseType:DATA) {
+          if ( (getPendingAcks(tbe) - in_msg.AckCount) == 0 ) {
+            trigger(Event:Data_all_Acks, in_msg.addr, cache_entry, tbe);
+          } else {
+            trigger(Event:Data, in_msg.addr, cache_entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:ACK) {
+          if ( (getPendingAcks(tbe) - in_msg.AckCount) == 0 ) {
+            trigger(Event:Ack_all, in_msg.addr, cache_entry, tbe);
+          } else {
+            trigger(Event:Ack, in_msg.addr, cache_entry, tbe);
+          }
+        } else if (in_msg.Type == CoherenceResponseType:UPDATE_ACK) {
+          trigger(Event:Update_Ack, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:WB_ACK) {
+          trigger(Event:WB_Ack, in_msg.addr, cache_entry, tbe);
+        } else {
+          error("Invalid L1 response type");
+        }
+      }
+    }
+  }
+
+  // Request Network - requests to this L1 cache
+  in_port(requestL1Network_in, RequestMsg, requestToL1Cache, rank = 1) {
+    if(requestL1Network_in.isReady(clockEdge())) {
+      peek(requestL1Network_in, RequestMsg, block_on="addr") {
+        assert(in_msg.Destination.isElement(machineID));
+
+        Entry cache_entry := getCacheEntry(in_msg.addr);
+        TBE tbe := TBEs[in_msg.addr];
+
+        if (in_msg.Type == CoherenceRequestType:INV) {
+          trigger(Event:Inv, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:GETX) {
+          trigger(Event:Fwd_GETX, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:GETS) {
+          trigger(Event:Fwd_GETS, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:GET_INSTR) {
+          trigger(Event:Fwd_GET_INSTR, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceRequestType:UPDATE) {
+          trigger(Event:Update, in_msg.addr, cache_entry, tbe);
+        } else {
+          error("Invalid forwarded request type");
+        }
+      }
+    }
+  }
+
+  // Mandatory Queue - CPU requests
+  in_port(mandatoryQueue_in, RubyRequest, mandatoryQueue, desc="...", rank = 0) {
+    if (mandatoryQueue_in.isReady(clockEdge())) {
+      peek(mandatoryQueue_in, RubyRequest, block_on="LineAddress") {
+
+        if (in_msg.Type == RubyRequestType:IFETCH) {
+          // Instruction fetch
+          Entry L1Icache_entry := getL1ICacheEntry(in_msg.LineAddress);
+          if (is_valid(L1Icache_entry)) {
+            trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                    L1Icache_entry, TBEs[in_msg.LineAddress]);
+          } else {
+            // Check if in D-cache
+            Entry L1Dcache_entry := getL1DCacheEntry(in_msg.LineAddress);
+            if (is_valid(L1Dcache_entry)) {
+              trigger(Event:L1_Replacement, in_msg.LineAddress,
+                      L1Dcache_entry, TBEs[in_msg.LineAddress]);
+            }
+
+            if (L1Icache.cacheAvail(in_msg.LineAddress)) {
+              trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                      L1Icache_entry, TBEs[in_msg.LineAddress]);
+            } else {
+              Addr addr := L1Icache.cacheProbe(in_msg.LineAddress);
+              trigger(Event:L1_Replacement, addr,
+                      getL1ICacheEntry(addr), TBEs[addr]);
+            }
+          }
+        } else {
+          // Data access
+          Entry L1Dcache_entry := getL1DCacheEntry(in_msg.LineAddress);
+          if (is_valid(L1Dcache_entry)) {
+            trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                    L1Dcache_entry, TBEs[in_msg.LineAddress]);
+          } else {
+            // Check if in I-cache
+            Entry L1Icache_entry := getL1ICacheEntry(in_msg.LineAddress);
+            if (is_valid(L1Icache_entry)) {
+              trigger(Event:L1_Replacement, in_msg.LineAddress,
+                      L1Icache_entry, TBEs[in_msg.LineAddress]);
+            }
+
+            if (L1Dcache.cacheAvail(in_msg.LineAddress)) {
+              trigger(mandatory_request_type_to_event(in_msg.Type), in_msg.LineAddress,
+                      L1Dcache_entry, TBEs[in_msg.LineAddress]);
+            } else {
+              Addr addr := L1Dcache.cacheProbe(in_msg.LineAddress);
+              trigger(Event:L1_Replacement, addr,
+                      getL1DCacheEntry(addr), TBEs[addr]);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ACTIONS - adapting MESI actions for Dragon protocol
+
+  action(a_issueGETS, "a", desc="Issue GETS") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETS;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  action(b_issueGETX, "b", desc="Issue GETX") {
+    peek(mandatoryQueue_in, RubyRequest) {
+      enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceRequestType:GETX;
+        out_msg.Requestor := machineID;
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.MessageSize := MessageSizeType:Control;
+        out_msg.Prefetch := in_msg.Prefetch;
+        out_msg.AccessMode := in_msg.AccessMode;
+      }
+    }
+  }
+
+  // Dragon-specific action: Issue UPDATE message
+  action(u_issueUPDATE, "u", desc="Issue UPDATE message") {
+    enqueue(requestL1Network_out, RequestMsg, l1_request_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:UPDATE;
+      out_msg.Requestor := machineID;
+      out_msg.DataBlk := cache_entry.DataBlk;
+      out_msg.Dirty := cache_entry.Dirty;
+      // Broadcast to all L1 caches - simplified for now
+      out_msg.Destination.broadcast(MachineType:L1Cache);
+      out_msg.Destination.remove(machineID);
+      out_msg.MessageSize := MessageSizeType:Request_Control;
+    }
+  }
+
+  action(d_sendDataToRequestor, "d", desc="Send data to requestor") {
+    peek(requestL1Network_in, RequestMsg) {
+      enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+        assert(is_valid(cache_entry));
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:DATA;
+        out_msg.DataBlk := cache_entry.DataBlk;
+        out_msg.Dirty := cache_entry.Dirty;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Data;
+      }
+    }
+  }
+
+  action(e_sendAckToRequestor, "e", desc="Send ACK to requestor") {
+    peek(requestL1Network_in, RequestMsg) {
+      enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:ACK;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Control;
+      }
+    }
+  }
+
+  // Dragon-specific action: Send UPDATE_ACK
+  action(ua_sendUpdateAck, "ua", desc="Send UPDATE_ACK") {
+    peek(requestL1Network_in, RequestMsg) {
+      enqueue(responseL1Network_out, ResponseMsg, l1_response_latency) {
+        out_msg.addr := address;
+        out_msg.Type := CoherenceResponseType:UPDATE_ACK;
+        out_msg.Sender := machineID;
+        out_msg.Destination.add(in_msg.Requestor);
+        out_msg.MessageSize := MessageSizeType:Response_Control;
+      }
+    }
+  }
+
+  action(g_issuePUTX, "g", desc="Send PUTX to L2") {
+    enqueue(requestL1Network_out, RequestMsg, l1_response_latency) {
+      assert(is_valid(cache_entry));
+      out_msg.addr := address;
+      out_msg.Type := CoherenceRequestType:PUTX;
+      out_msg.DataBlk := cache_entry.DataBlk;
+      out_msg.Dirty := cache_entry.Dirty;
+      out_msg.Requestor:= machineID;
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
+                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      if (cache_entry.Dirty) {
+        out_msg.MessageSize := MessageSizeType:Writeback_Data;
+      } else {
+        out_msg.MessageSize := MessageSizeType:Writeback_Control;
+      }
+    }
+  }
+
+  action(h_load_hit, "h", desc="Notify sequencer load completed") {
+    assert(is_valid(cache_entry));
+    DPRINTF(RubySlicc, "%s\n", cache_entry.DataBlk);
+    L1Dcache.setMRU(cache_entry);
+    sequencer.readCallback(address, cache_entry.DataBlk);
+  }
+
+  action(hi_ifetch_hit, "hi", desc="Notify sequencer ifetch completed") {
+    assert(is_valid(cache_entry));
+    DPRINTF(RubySlicc, "%s\n", cache_entry.DataBlk);
+    L1Icache.setMRU(cache_entry);
+    sequencer.readCallback(address, cache_entry.DataBlk);
+  }
+
+  action(hs_store_hit, "hs", desc="Notify sequencer store completed") {
+    assert(is_valid(cache_entry));
+    DPRINTF(RubySlicc, "%s\n", cache_entry.DataBlk);
+    L1Dcache.setMRU(cache_entry);
+    sequencer.writeCallback(address, cache_entry.DataBlk);
+    cache_entry.Dirty := true;
+  }
+
+  action(i_allocateTBE, "i", desc="Allocate TBE") {
+    check_allocate(TBEs);
+    assert(is_valid(cache_entry));
+    TBEs.allocate(address);
+    set_tbe(TBEs[address]);
+    tbe.isPrefetch := false;
+    tbe.Dirty := cache_entry.Dirty;
+    tbe.DataBlk := cache_entry.DataBlk;
+  }
+
+  action(s_deallocateTBE, "s", desc="Deallocate TBE") {
+    TBEs.deallocate(address);
+    unset_tbe();
+  }
+
+  action(uu_writeDataToCache, "uu", desc="Write data to cache") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(cache_entry));
+      cache_entry.DataBlk := in_msg.DataBlk;
+      cache_entry.Dirty := in_msg.Dirty;
+    }
+  }
+
+  // Dragon-specific action: Update data from UPDATE message
+  action(uud_updateDataFromUpdate, "uud", desc="Update data from UPDATE message") {
+    peek(requestL1Network_in, RequestMsg) {
+      assert(is_valid(cache_entry));
+      cache_entry.DataBlk := in_msg.DataBlk;
+      cache_entry.Dirty := in_msg.Dirty;
+    }
+  }
+
+  action(q_updateAckCount, "q", desc="Update ack count") {
+    peek(responseL1Network_in, ResponseMsg) {
+      assert(is_valid(tbe));
+      tbe.pendingAcks := tbe.pendingAcks - in_msg.AckCount;
+    }
+  }
+
+  action(ff_deallocateL1CacheBlock, "ff", desc="Deallocate L1 cache block") {
+    if (L1Dcache.isTagPresent(address)) {
+      L1Dcache.deallocate(address);
+    } else {
+      L1Icache.deallocate(address);
+    }
+    unset_cache_entry();
+  }
+
+  action(oo_allocateL1DCacheBlock, "oo", desc="Allocate L1 D-cache block") {
+    if (is_invalid(cache_entry)) {
+      set_cache_entry(L1Dcache.allocate(address, new Entry));
+    }
+  }
+
+  action(pp_allocateL1ICacheBlock, "pp", desc="Allocate L1 I-cache block") {
+    if (is_invalid(cache_entry)) {
+      set_cache_entry(L1Icache.allocate(address, new Entry));
+    }
+  }
+
+  action(k_popMandatoryQueue, "k", desc="Pop mandatory queue") {
+    mandatoryQueue_in.dequeue(clockEdge());
+  }
+
+  action(l_popRequestQueue, "l", desc="Pop request queue") {
+    Tick delay := requestL1Network_in.dequeue(clockEdge());
+    profileMsgDelay(2, ticksToCycles(delay));
+  }
+
+  action(o_popIncomingResponseQueue, "o", desc="Pop response queue") {
+    Tick delay := responseL1Network_in.dequeue(clockEdge());
+    profileMsgDelay(1, ticksToCycles(delay));
+  }
+
+  action(kd_wakeUpDependents, "kd", desc="Wake up dependents") {
+    wakeUpBuffers(address);
+  }
+
+  // DRAGON PROTOCOL TRANSITIONS
+
+  // Transitions from Invalid (I)
+  transition({NP, I}, Load, IS) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    a_issueGETS;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Ifetch, IS) {
+    pp_allocateL1ICacheBlock;
+    i_allocateTBE;
+    a_issueGETS;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, Store, IM) {
+    oo_allocateL1DCacheBlock;
+    i_allocateTBE;
+    b_issueGETX;
+    k_popMandatoryQueue;
+  }
+
+  transition({NP, I}, {Inv, Fwd_GETS, Fwd_GETX, Fwd_GET_INSTR, Update}) {
+    e_sendAckToRequestor;
+    l_popRequestQueue;
+  }
+
+  // Transitions from Exclusive-clean (E)
+  transition(E, Load) {
+    h_load_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(E, Ifetch) {
+    hi_ifetch_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(E, Store, M) {
+    hs_store_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(E, Fwd_GETS, SC) {
+    d_sendDataToRequestor;
+    l_popRequestQueue;
+  }
+
+  transition(E, Fwd_GETX, I) {
+    d_sendDataToRequestor;
+    ff_deallocateL1CacheBlock;
+    l_popRequestQueue;
+  }
+
+  transition(E, Update, SC_U) {
+    uud_updateDataFromUpdate;
+    ua_sendUpdateAck;
+    l_popRequestQueue;
+  }
+
+  transition(SC_U, Update_Ack, SC) {
+    o_popIncomingResponseQueue;
+  }
+
+  transition(E, L1_Replacement, EI) {
+    i_allocateTBE;
+    g_issuePUTX;
+    ff_deallocateL1CacheBlock;
+  }
+
+  // Transitions from Shared-clean (SC)
+  transition(SC, Load) {
+    h_load_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(SC, Ifetch) {
+    hi_ifetch_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(SC, Store, SM_A) {
+    i_allocateTBE;
+    hs_store_hit;
+    u_issueUPDATE;
+    k_popMandatoryQueue;
+  }
+
+  transition(SC, Fwd_GETS) {
+    d_sendDataToRequestor;
+    l_popRequestQueue;
+  }
+
+  transition(SC, Fwd_GETX, I) {
+    d_sendDataToRequestor;
+    ff_deallocateL1CacheBlock;
+    l_popRequestQueue;
+  }
+
+  transition(SC, Update, SC_U) {
+    uud_updateDataFromUpdate;
+    ua_sendUpdateAck;
+    l_popRequestQueue;
+  }
+
+  transition(SC, Inv, I) {
+    e_sendAckToRequestor;
+    ff_deallocateL1CacheBlock;
+    l_popRequestQueue;
+  }
+
+  transition(SC, L1_Replacement, SCI) {
+    i_allocateTBE;
+    g_issuePUTX;
+    ff_deallocateL1CacheBlock;
+  }
+
+  // Transitions from Shared-modified (SM)
+  transition(SM, Load) {
+    h_load_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(SM, Ifetch) {
+    hi_ifetch_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(SM, Store, SM_A) {
+    i_allocateTBE;
+    hs_store_hit;
+    u_issueUPDATE;
+    k_popMandatoryQueue;
+  }
+
+  transition(SM, Fwd_GETS) {
+    d_sendDataToRequestor;
+    l_popRequestQueue;
+  }
+
+  transition(SM, Fwd_GETX, I) {
+    d_sendDataToRequestor;
+    ff_deallocateL1CacheBlock;
+    l_popRequestQueue;
+  }
+
+  transition(SM, Inv, I) {
+    e_sendAckToRequestor;
+    ff_deallocateL1CacheBlock;
+    l_popRequestQueue;
+  }
+
+  transition(SM, L1_Replacement, SMI) {
+    i_allocateTBE;
+    g_issuePUTX;
+    ff_deallocateL1CacheBlock;
+  }
+
+  // Transitions from Modified (M)
+  transition(M, Load) {
+    h_load_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(M, Ifetch) {
+    hi_ifetch_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(M, Store) {
+    hs_store_hit;
+    k_popMandatoryQueue;
+  }
+
+  transition(M, Fwd_GETS, SM) {
+    d_sendDataToRequestor;
+    l_popRequestQueue;
+  }
+
+  transition(M, Fwd_GETX, I) {
+    d_sendDataToRequestor;
+    ff_deallocateL1CacheBlock;
+    l_popRequestQueue;
+  }
+
+  transition(M, Inv, I) {
+    e_sendAckToRequestor;
+    ff_deallocateL1CacheBlock;
+    l_popRequestQueue;
+  }
+
+  transition(M, L1_Replacement, MI) {
+    i_allocateTBE;
+    g_issuePUTX;
+    ff_deallocateL1CacheBlock;
+  }
+
+  // Transitions for pending UPDATE acknowledgments (Dragon-specific)
+  transition(SM_A, Update_Ack, SM) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Transient state transitions from memory responses
+  transition(IS, Data_Exclusive, E) {
+    uu_writeDataToCache;
+    h_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS, Data_all_Acks, SC) {
+    uu_writeDataToCache;
+    h_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IM, Data_Exclusive, M) {
+    uu_writeDataToCache;
+    hs_store_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IM, Data_all_Acks, M) {
+    uu_writeDataToCache;
+    hs_store_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Writeback acknowledgment transitions
+  transition({EI, MI, SMI, SCI}, WB_Ack, I) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Stall transitions for busy states
+  transition({IS, IM, SM_A, EI, MI, SMI, SCI, SC_U, E_U, SINK_WB_ACK},
+             {Load, Ifetch, Store, L1_Replacement}) {
+    // Stall for busy states - simplified
+  }
+}
