@@ -54,17 +54,17 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
    bool send_evictions;
    bool enable_prefetch := "False";
 
-   // Message Queues - reuse MESI structure
-   MessageBuffer * requestFromL1Cache, network="To", virtual_network="0",
+   // Message Queues - aligned with Dragon Directory controller
+   MessageBuffer * requestFromL1Cache, network="To", virtual_network="2",
         vnet_type="request";
-   MessageBuffer * responseFromL1Cache, network="To", virtual_network="1",
+   MessageBuffer * responseFromL1Cache, network="To", virtual_network="4",
         vnet_type="response";
-   MessageBuffer * unblockFromL1Cache, network="To", virtual_network="2",
+   MessageBuffer * unblockFromL1Cache, network="To", virtual_network="5",
         vnet_type="unblock";
 
-   MessageBuffer * requestToL1Cache, network="From", virtual_network="2",
+   MessageBuffer * requestToL1Cache, network="From", virtual_network="3",
         vnet_type="request";
-   MessageBuffer * responseToL1Cache, network="From", virtual_network="1",
+   MessageBuffer * responseToL1Cache, network="From", virtual_network="4",
         vnet_type="response";
 
    MessageBuffer * optionalQueue;
@@ -81,7 +81,8 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
     M, AccessPermission:Read_Write, desc="Modified (single copy, dirty)", format="!b";
 
     // Transient States for memory requests
-    IS, AccessPermission:Busy, desc="Issued GETS, waiting for response";
+    IS, AccessPermission:Busy, desc="Issued GETS for data, waiting for response";
+    IS_I, AccessPermission:Busy, desc="Issued GETS for instruction, waiting for response";
     IM, AccessPermission:Busy, desc="Issued GETX, waiting for response";
     SM_A, AccessPermission:Busy, desc="SM waiting for update acknowledgments";
 
@@ -122,6 +123,10 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
     Ack,             desc="Acknowledgment";
     Ack_all,         desc="Final acknowledgment";
     WB_Ack,          desc="Writeback acknowledgment";
+    WB_Nack,         desc="Writeback negative acknowledgment";
+    Memory_Data,     desc="Data from memory";
+    Memory_Ack,      desc="Ack from memory";
+    Unblock,         desc="Unblock message";
 
     // Internal events
     L1_Replacement,  desc="L1 cache replacement", format="!r";
@@ -305,7 +310,18 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
           trigger(Event:Update_Ack, in_msg.addr, cache_entry, tbe);
         } else if (in_msg.Type == CoherenceResponseType:WB_ACK) {
           trigger(Event:WB_Ack, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:WB_NACK) {
+          trigger(Event:WB_Nack, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:MEMORY_DATA) {
+          trigger(Event:Memory_Data, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:MEMORY_ACK) {
+          trigger(Event:Memory_Ack, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:UNBLOCK) {
+          trigger(Event:Unblock, in_msg.addr, cache_entry, tbe);
+        } else if (in_msg.Type == CoherenceResponseType:EXCLUSIVE_UNBLOCK) {
+          trigger(Event:Unblock, in_msg.addr, cache_entry, tbe);
         } else {
+          DPRINTF(RubySlicc, "Unknown response type in Dragon L1: %s\n", in_msg.Type);
           error("Invalid L1 response type");
         }
       }
@@ -402,8 +418,8 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GETS;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:Directory,
+                          0, 0, intToID(0)));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -417,8 +433,8 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
         out_msg.addr := address;
         out_msg.Type := CoherenceRequestType:GETX;
         out_msg.Requestor := machineID;
-        out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+        out_msg.Destination.add(mapAddressToRange(address, MachineType:Directory,
+                          0, 0, intToID(0)));
         out_msg.MessageSize := MessageSizeType:Control;
         out_msg.Prefetch := in_msg.Prefetch;
         out_msg.AccessMode := in_msg.AccessMode;
@@ -490,8 +506,8 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
       out_msg.DataBlk := cache_entry.DataBlk;
       out_msg.Dirty := cache_entry.Dirty;
       out_msg.Requestor:= machineID;
-      out_msg.Destination.add(mapAddressToRange(address, MachineType:L2Cache,
-                          l2_select_low_bit, l2_select_num_bits, intToID(0)));
+      out_msg.Destination.add(mapAddressToRange(address, MachineType:Directory,
+                          0, 0, intToID(0)));
       if (cache_entry.Dirty) {
         out_msg.MessageSize := MessageSizeType:Writeback_Data;
       } else {
@@ -542,6 +558,7 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
       assert(is_valid(cache_entry));
       cache_entry.DataBlk := in_msg.DataBlk;
       cache_entry.Dirty := in_msg.Dirty;
+      DPRINTF(RubySlicc, "Dragon L1: Writing data to cache for addr %s, DataBlk: %s\n", address, in_msg.DataBlk);
     }
   }
 
@@ -610,7 +627,7 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
     k_popMandatoryQueue;
   }
 
-  transition({NP, I}, Ifetch, IS) {
+  transition({NP, I}, Ifetch, IS_I) {
     pp_allocateL1ICacheBlock;
     i_allocateTBE;
     a_issueGETS;
@@ -807,6 +824,7 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
   }
 
   // Transient state transitions from memory responses
+  // Data load responses (use data cache callback)
   transition(IS, Data_Exclusive, E) {
     uu_writeDataToCache;
     h_load_hit;
@@ -818,6 +836,23 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
   transition(IS, Data_all_Acks, SC) {
     uu_writeDataToCache;
     h_load_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Instruction fetch responses (use instruction cache callback)
+  transition(IS_I, Data_Exclusive, E) {
+    uu_writeDataToCache;
+    hi_ifetch_hit;
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  transition(IS_I, Data_all_Acks, SC) {
+    uu_writeDataToCache;
+    hi_ifetch_hit;
     s_deallocateTBE;
     o_popIncomingResponseQueue;
     kd_wakeUpDependents;
@@ -846,8 +881,28 @@ machine(MachineType:L1Cache, "Dragon Protocol L1 Cache Controller")
     kd_wakeUpDependents;
   }
 
+  // Writeback negative acknowledgment transitions
+  transition({EI, MI, SMI, SCI}, WB_Nack, I) {
+    s_deallocateTBE;
+    o_popIncomingResponseQueue;
+    kd_wakeUpDependents;
+  }
+
+  // Memory and unblock message transitions (basic implementations)
+  transition({IS, IM, SM_A, EI, MI, SMI, SCI}, Memory_Data) {
+    o_popIncomingResponseQueue;
+  }
+
+  transition({IS, IM, SM_A, EI, MI, SMI, SCI}, Memory_Ack) {
+    o_popIncomingResponseQueue;
+  }
+
+  transition({E, SC, SM, M, IS, IM, SM_A, EI, MI, SMI, SCI}, Unblock) {
+    o_popIncomingResponseQueue;
+  }
+
   // Stall transitions for busy states
-  transition({IS, IM, SM_A, EI, MI, SMI, SCI, SC_U, E_U, SINK_WB_ACK},
+  transition({IS, IS_I, IM, SM_A, EI, MI, SMI, SCI, SC_U, E_U, SINK_WB_ACK},
              {Load, Ifetch, Store, L1_Replacement}) {
     // Stall for busy states - simplified
   }

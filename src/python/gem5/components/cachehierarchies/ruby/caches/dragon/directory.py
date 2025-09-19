@@ -48,10 +48,16 @@ class Directory(Dragon_Directory_Controller):
         self.responseToDir.in_port = network.out_port
         self.dmaRequestToDir = MessageBuffer(ordered=True)
         self.dmaRequestToDir.in_port = network.out_port
+        self.unblockToDir = MessageBuffer()
+        self.unblockToDir.in_port = network.out_port
 
         # Outgoing response queues
         self.responseFromDir = MessageBuffer()
         self.responseFromDir.out_port = network.in_port
+        self.dmaResponseFromDir = MessageBuffer()
+        self.dmaResponseFromDir.out_port = network.in_port
+        self.forwardFromDir = MessageBuffer()
+        self.forwardFromDir.out_port = network.in_port
 
         # Memory interface queues
         self.requestToMemory = MessageBuffer()

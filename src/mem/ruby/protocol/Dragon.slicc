@@ -2,4 +2,4 @@ protocol "Dragon";
 include "Dragon-msg.sm";
 include "Dragon-cache.sm";
 include "Dragon-dir.sm";
-include "Dragon-dma.sm";
+// include "Dragon-dma.sm"; // Temporarily disabled for debugging

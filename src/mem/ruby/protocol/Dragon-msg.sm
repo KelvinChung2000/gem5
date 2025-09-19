@@ -73,6 +73,7 @@ enumeration(CoherenceResponseType, desc="Dragon protocol response types") {
   // Memory and control responses
   MEMORY_ACK,     desc="Ack from memory controller";
   WB_ACK,         desc="Writeback ack";
+  WB_NACK,        desc="Writeback nack";
   UNBLOCK,        desc="Unblock message";
   EXCLUSIVE_UNBLOCK, desc="Exclusive unblock";
 }
